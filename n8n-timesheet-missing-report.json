@@ -1,0 +1,194 @@
+{
+  "name": "Timesheet Missing Report — FINAL",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "timesheet/missing-report",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "ts-webhook",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-2200, 500],
+      "webhookId": "timesheet-missing-report"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse month/year from webhook query params\nconst query = $input.first().json.query || {};\nconst MONTH_NAMES = ['January','February','March','April','May','June',\n  'July','August','September','October','November','December'];\n\nlet monthInput = (query.month || '').toString().trim();\nlet year       = parseInt(query.year || new Date().getFullYear(), 10);\nlet monthIndex = -1;\n\nconst num = parseInt(monthInput, 10);\nif (!isNaN(num) && num >= 1 && num <= 12) monthIndex = num - 1;\nelse monthIndex = MONTH_NAMES.findIndex(m => m.toLowerCase() === monthInput.toLowerCase());\n\nif (monthIndex === -1) throw new Error(`Invalid month: \"${monthInput}\"`);\n\nconst monthName   = MONTH_NAMES[monthIndex];\nconst monthNum    = String(monthIndex + 1).padStart(2, '0');\nconst daysInMonth = new Date(year, monthIndex + 1, 0).getDate();\n\nconst today          = new Date();\nconst isCurrentMonth = (today.getFullYear() === year && today.getMonth() === monthIndex);\nconst endDay         = isCurrentMonth ? today.getDate() : daysInMonth;\n\nconst allDays = [];\nfor (let d = 1; d <= endDay; d++) {\n  const isoDate = `${year}-${monthNum}-${String(d).padStart(2,'0')}`;\n  const dateObj = new Date(year, monthIndex, d);\n  allDays.push({ day: d, dayStr: String(d), isoDate, dayOfWeek: dateObj.getDay() });\n}\n\nreturn [{ json: {\n  monthName, monthIndex, monthNum, year, daysInMonth, endDay,\n  isCurrentMonth, allDays,\n  spreadsheetAttendance: '1U3lkiaGREPPD5bxNzcm1veKDj-sUerXk3-QuN-EbLFs',\n  spreadsheetTimesheet:  'REPLACE_WITH_TIMESHEET_SPREADSHEET_ID',\n  reportFileName: `Timesheet_Missing_${monthName}_${year}.xlsx`\n}}];"
+      },
+      "id": "ts-parse-params",
+      "name": "Parse Request Params",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1976, 500],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $json.spreadsheetAttendance + '/values/' + encodeURIComponent($json.monthName) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {}
+      },
+      "id": "ts-fetch-attendance",
+      "name": "Fetch Attendance Sheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-1752, 400],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "3bn71I8lHO84Zpps",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $json.spreadsheetTimesheet + '/values/Employees' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {}
+      },
+      "id": "ts-fetch-employees",
+      "name": "Fetch Timesheet Employees",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-1752, 600],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "3bn71I8lHO84Zpps",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "append"
+      },
+      "id": "ts-merge-fetches",
+      "name": "Merge Attendance + Employees",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [-1640, 500]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build per-employee required working days from attendance + timesheet employees\n// Reads BOTH upstream payloads from a Merge (append) node.\n//   $input.all()[0] = Fetch Attendance Sheet response\n//   $input.all()[1] = Fetch Timesheet Employees response\n// Params come from the Parse Request Params node via $('Parse Request Params').\n\nconst WORKING_STATUSES = new Set(['O','R','HD','CL','OD']);\nconst SKIP_KEYWORDS    = ['saturday','sunday','holiday','leave','off','pongal','republic',\n  'new year','christmas','diwali','independence','gandhi','good friday','may day'];\n\nconst params    = $('Parse Request Params').first().json;\nconst allDays   = params.allDays;\nconst monthName = params.monthName;\n\nconst inputs = $input.all();\nif (inputs.length < 2) throw new Error(`Expected 2 merged inputs, got ${inputs.length}`);\n\nconst attResp   = inputs[0].json;\nconst tsEmpResp = inputs[1].json;\n\n// ── Parse Attendance Sheet ──────────────────────────────────────\nconst attValues = attResp.values || [];\nif (attValues.length === 0) throw new Error(`No data in attendance sheet: ${monthName}`);\n\nlet headerRowIdx = -1;\nfor (let i = 0; i < Math.min(attValues.length, 5); i++) {\n  const row = attValues[i] || [];\n  if (row.some(c => (c||'').toString().toLowerCase().includes('name of the employee'))) {\n    headerRowIdx = i;\n    break;\n  }\n}\nif (headerRowIdx === -1) throw new Error('Header row not found in attendance sheet');\n\nconst headers = attValues[headerRowIdx].map(h => (h||'').toString().trim());\nconst nameCol = headers.findIndex(h => h.toLowerCase().includes('name of the employee'));\nif (nameCol === -1) throw new Error('Name column not found. Headers: ' + JSON.stringify(headers));\n\n// Use an array (not a name-keyed map) so duplicate-name employees aren't dropped.\n// Start at headerRowIdx + 1 so we don't accidentally skip the first employee row.\nconst empWorkingDaysList = [];\nfor (let i = headerRowIdx + 1; i < attValues.length; i++) {\n  const row  = attValues[i];\n  if (!row || !row[nameCol]) continue;\n  const name = (row[nameCol] || '').toString().trim();\n  if (!name) continue;\n  // Skip a possible blank/separator row that has a non-data label\n  if (name.toLowerCase() === 'name of the employee') continue;\n\n  const workingDays = [];\n  for (const wd of allDays) {\n    if (wd.dayOfWeek === 0 || wd.dayOfWeek === 6) continue;\n    const colIdx = headers.findIndex(h => h.toString().trim() === wd.dayStr);\n    if (colIdx === -1) continue;\n\n    const cellRaw = (row[colIdx] || '').toString().trim();\n    const cellUp  = cellRaw.toUpperCase();\n    const cellLow = cellRaw.toLowerCase();\n\n    if (SKIP_KEYWORDS.some(kw => cellLow.includes(kw))) continue;\n    if (cellLow === 'saturday' || cellLow === 'sunday') continue;\n    if (!cellRaw) continue;\n\n    const code = cellUp.split(' ')[0];\n    if (WORKING_STATUSES.has(code)) workingDays.push(wd.isoDate);\n  }\n  empWorkingDaysList.push({ name, workingDays });\n}\nconsole.log(`Attendance employees parsed: ${empWorkingDaysList.length}`);\n\n// ── Parse Timesheet Employees Master ────────────────────────────\nconst tsEmpValues = tsEmpResp.values || [];\nconst tsHdr     = tsEmpValues[0] ? tsEmpValues[0].map(h=>(h||'').toString().trim().toLowerCase()) : [];\nconst tsIdCol   = tsHdr.findIndex(h => h.includes('empid') || h.includes('employee id') || h === 'id');\nconst tsNameCol = tsHdr.findIndex(h => h.includes('name'));\nconst tsTabCol  = tsHdr.findIndex(h => h.includes('tab'));\n\nconst tsEmpMap = {};\nfor (let i = 1; i < tsEmpValues.length; i++) {\n  const r     = tsEmpValues[i];\n  const eid   = tsIdCol   >= 0 ? (r[tsIdCol]   || '').toString().trim() : '';\n  const ename = tsNameCol >= 0 ? (r[tsNameCol] || '').toString().trim() : '';\n  const tab   = tsTabCol  >= 0 ? (r[tsTabCol]  || '').toString().trim() : ename;\n  if (ename) tsEmpMap[ename.toLowerCase()] = { empId: eid, empName: ename, tabName: tab || ename };\n}\n\n// ── Match attendance employees to timesheet employees ──────────\nconst out = [];\nfor (const attData of empWorkingDaysList) {\n  const nameLow = attData.name.toLowerCase();\n  const tsInfo  = tsEmpMap[nameLow] || { empId: '', empName: attData.name, tabName: attData.name };\n  out.push({ json: {\n    empId:        tsInfo.empId,\n    empName:      attData.name,\n    tabName:      tsInfo.tabName,\n    workingDays:  attData.workingDays,\n    workingCount: attData.workingDays.length,\n    spreadsheetTimesheet: params.spreadsheetTimesheet,\n    monthName:    params.monthName,\n    year:         params.year,\n    reportFileName: params.reportFileName\n  }});\n}\nconsole.log(`Total employees emitted: ${out.length}`);\n\nreturn out;"
+      },
+      "id": "ts-build-working-days",
+      "name": "Build Employee Working Days",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1440, 500],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $json.spreadsheetTimesheet + '/values/' + encodeURIComponent($json.tabName) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {}
+      },
+      "id": "ts-fetch-emp-timesheet",
+      "name": "Fetch Employee Timesheet Tab",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-1216, 500],
+      "alwaysOutputData": true,
+      "continueOnFail": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "3bn71I8lHO84Zpps",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate timesheet entries for each employee\nconst empData     = $('Build Employee Working Days').all();\nconst tsResponses = $input.all();\n\nconst results = [];\n\nfor (let idx = 0; idx < empData.length; idx++) {\n  const emp    = empData[idx].json;\n  const tsResp = tsResponses[idx];\n\n  const empId       = emp.empId;\n  const empName     = emp.empName;\n  const tabName     = emp.tabName;\n  const workingDays = emp.workingDays || [];\n\n  const tsValues = (tsResp && tsResp.json && tsResp.json.values) ? tsResp.json.values : [];\n\n  let hdrIdx   = -1;\n  let dateCol  = -1;\n  let hoursCol = -1;\n\n  for (let i = 0; i < Math.min(tsValues.length, 6); i++) {\n    const row = tsValues[i] || [];\n    const lower = row.map(c => (c||'').toString().trim().toLowerCase());\n    if (lower.includes('day') && lower.includes('date') && lower.includes('hours')) {\n      hdrIdx   = i;\n      dateCol  = lower.indexOf('date');\n      hoursCol = lower.indexOf('hours');\n      break;\n    }\n  }\n\n  const filledDates = new Set();\n\n  if (hdrIdx >= 0 && dateCol >= 0 && hoursCol >= 0) {\n    for (let i = hdrIdx + 1; i < tsValues.length; i++) {\n      const row = tsValues[i];\n      if (!row) continue;\n      const rawDate = (row[dateCol]  || '').toString().trim();\n      const hours   = (row[hoursCol] || '').toString().trim();\n\n      let isoDate = null;\n      const m1 = rawDate.match(/^(\\d{4})-(\\d{2})-(\\d{2})/);\n      const m2 = rawDate.match(/^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{4})/);\n      const m3 = rawDate.match(/^(\\d{1,2})-(\\d{1,2})-(\\d{4})/);\n      if (m1) isoDate = `${m1[1]}-${m1[2]}-${m1[3]}`;\n      else if (m2) isoDate = `${m2[3]}-${m2[1].padStart(2,'0')}-${m2[2].padStart(2,'0')}`;\n      else if (m3) isoDate = `${m3[3]}-${m3[1].padStart(2,'0')}-${m3[2].padStart(2,'0')}`;\n\n      if (!isoDate) continue;\n\n      const hoursNum = parseFloat(hours);\n      const isValid  = hours !== '' && hours !== '0' && hours !== null &&\n                       (isNaN(hoursNum) ? true : hoursNum > 0);\n      if (isValid) filledDates.add(isoDate);\n    }\n  }\n\n  const filledDaysList  = workingDays.filter(d => filledDates.has(d));\n  const missingDaysList = workingDays.filter(d => !filledDates.has(d));\n\n  results.push({ json: {\n    empId, empName, tabName,\n    workingDays,\n    workingCount:  workingDays.length,\n    filledDays:    filledDaysList,\n    filledCount:   filledDaysList.length,\n    missingDays:   missingDaysList,\n    missingCount:  missingDaysList.length,\n    monthName:      emp.monthName,\n    year:           emp.year,\n    reportFileName: emp.reportFileName\n  }});\n}\n\nreturn results;"
+      },
+      "id": "ts-validate",
+      "name": "Validate Timesheet Entries",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-992, 500],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate Excel report WITHOUT external libraries.\n// Builds a minimal valid .xlsx (OOXML) by writing XML parts and packing\n// them into a ZIP archive (stored, no compression — still a valid xlsx).\n// Uses only globals (Buffer) — no require() calls.\n\nconst results = $input.all();\nif (results.length === 0) throw new Error('No data to generate report');\n\nconst meta            = results[0].json;\nconst monthName       = meta.monthName;\nconst year            = meta.year;\nconst reportFileName  = meta.reportFileName || `Timesheet_Missing_${monthName}_${year}.xlsx`;\n\nconst totalWorking = results.reduce((s, i) => s + (i.json.workingCount || 0), 0);\nconst totalFilled  = results.reduce((s, i) => s + (i.json.filledCount  || 0), 0);\nconst totalMissing = results.reduce((s, i) => s + (i.json.missingCount || 0), 0);\n\n// ── XML helpers ──────────────────────────────────────────────\nconst esc = (s) => String(s == null ? '' : s)\n  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;').replace(/'/g, '&apos;');\nconst colLetter = (n) => { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };\n\n// Shared strings table\nconst sst = []; const sstIdx = new Map();\nconst sstAdd = (v) => { const k = String(v); if (sstIdx.has(k)) return sstIdx.get(k); const i = sst.length; sst.push(k); sstIdx.set(k, i); return i; };\n\n// styles.xml — index map matches the order written below\n//  0 default | 1 title | 2 generated-on | 3 header | 4 cell | 5 cell-center\n//  6 missing-bad | 7 missing-good | 8 alt-row | 9 alt-row-center\n// 10 totals-label | 11 totals-num | 12 totals-bad | 13 totals-good\n// 14 detail-title | 15 detail-header | 16 detail-date | 17 detail-day\nfunction buildStyles() {\n  return `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n<fonts count=\"7\">\n  <font><sz val=\"11\"/><name val=\"Calibri\"/></font>\n  <font><b/><sz val=\"14\"/><color rgb=\"FFFFFFFF\"/><name val=\"Calibri\"/></font>\n  <font><i/><sz val=\"10\"/><color rgb=\"FF666666\"/><name val=\"Calibri\"/></font>\n  <font><b/><sz val=\"11\"/><color rgb=\"FFFFFFFF\"/><name val=\"Calibri\"/></font>\n  <font><b/><sz val=\"11\"/><color rgb=\"FF9C0006\"/><name val=\"Calibri\"/></font>\n  <font><b/><sz val=\"11\"/><color rgb=\"FF276221\"/><name val=\"Calibri\"/></font>\n  <font><b/><sz val=\"13\"/><color rgb=\"FFFFFFFF\"/><name val=\"Calibri\"/></font>\n</fonts>\n<fills count=\"9\">\n  <fill><patternFill patternType=\"none\"/></fill>\n  <fill><patternFill patternType=\"gray125\"/></fill>\n  <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF1A73E8\"/></patternFill></fill>\n  <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF4472C4\"/></patternFill></fill>\n  <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFC7CE\"/></patternFill></fill>\n  <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFC6EFCE\"/></patternFill></fill>\n  <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF2F2F2\"/></patternFill></fill>\n  <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFCC0000\"/></patternFill></fill>\n  <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF843C0C\"/></patternFill></fill>\n</fills>\n<borders count=\"2\">\n  <border><left/><right/><top/><bottom/><diagonal/></border>\n  <border><left/><right/><top style=\"medium\"><color rgb=\"FF000000\"/></top><bottom/><diagonal/></border>\n</borders>\n<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\n<cellXfs count=\"18\">\n  <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>\n  <xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"2\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"3\" fillId=\"3\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>\n  <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"4\" fillId=\"4\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"5\" fillId=\"5\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"0\" fillId=\"6\" borderId=\"0\" xfId=\"0\" applyFill=\"1\"/>\n  <xf numFmtId=\"0\" fontId=\"0\" fillId=\"6\" borderId=\"0\" xfId=\"0\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/><protection/></xf>\n  <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"4\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"5\" fillId=\"5\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"6\" fillId=\"7\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"3\" fillId=\"8\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"0\" fillId=\"6\" borderId=\"0\" xfId=\"0\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n  <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>\n</cellXfs>\n<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>\n<dxfs count=\"0\"/>\n<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/>\n</styleSheet>`;\n}\n\n// ── Build Sheet 1 (Summary) ───────────────────────────────────\nfunction buildSummarySheet() {\n  const rows = [];\n  const cell = (col, row, val, styleId, type) => {\n    const ref = colLetter(col) + row;\n    if (type === 's') return `<c r=\"${ref}\" s=\"${styleId}\" t=\"s\"><v>${val}</v></c>`;\n    if (type === 'n') return `<c r=\"${ref}\" s=\"${styleId}\"><v>${val}</v></c>`;\n    return `<c r=\"${ref}\" s=\"${styleId}\"/>`;\n  };\n\n  // Row 1: title (merged A1:F1)\n  rows.push(`<row r=\"1\" ht=\"32\" customHeight=\"1\">${cell(1,1,sstAdd(`Timesheet Missing Report — ${monthName} ${year}`),1,'s')}${cell(2,1,'',1)}${cell(3,1,'',1)}${cell(4,1,'',1)}${cell(5,1,'',1)}${cell(6,1,'',1)}</row>`);\n\n  // Row 2: generated date (merged A2:F2)\n  const genStr = `Generated on: ${new Date().toLocaleDateString('en-IN')}`;\n  rows.push(`<row r=\"2\">${cell(1,2,sstAdd(genStr),2,'s')}${cell(2,2,'',2)}${cell(3,2,'',2)}${cell(4,2,'',2)}${cell(5,2,'',2)}${cell(6,2,'',2)}</row>`);\n\n  // Row 3: header\n  const heads = ['#', 'Employee ID', 'Employee Name', 'Working Days', 'Filled Days', 'Missing Days'];\n  let hr = '<row r=\"3\" ht=\"22\" customHeight=\"1\">';\n  heads.forEach((h, i) => { hr += cell(i+1, 3, sstAdd(h), 3, 's'); });\n  hr += '</row>';\n  rows.push(hr);\n\n  // Data rows\n  let r = 4;\n  results.forEach((item, idx) => {\n    const d = item.json;\n    const sno = idx + 1;\n    const isAlt = (sno % 2 === 0);\n    const baseStyle = isAlt ? 8 : 4;\n    const baseCenter = isAlt ? 9 : 5;\n    const missingStyle = d.missingCount > 0 ? 6 : 7;\n\n    let row = `<row r=\"${r}\" ht=\"20\" customHeight=\"1\">`;\n    row += cell(1, r, sno, baseCenter, 'n');\n    row += cell(2, r, sstAdd(d.empId || '-'), baseStyle, 's');\n    row += cell(3, r, sstAdd(d.empName || ''), baseStyle, 's');\n    row += cell(4, r, d.workingCount || 0, baseCenter, 'n');\n    row += cell(5, r, d.filledCount  || 0, baseCenter, 'n');\n    row += cell(6, r, d.missingCount || 0, missingStyle, 'n');\n    row += '</row>';\n    rows.push(row);\n    r++;\n  });\n\n  // Totals row\n  let tr = `<row r=\"${r}\">`;\n  tr += cell(1, r, '', 10);\n  tr += cell(2, r, '', 10);\n  tr += cell(3, r, sstAdd('TOTAL'), 10, 's');\n  tr += cell(4, r, totalWorking, 11, 'n');\n  tr += cell(5, r, totalFilled,  11, 'n');\n  tr += cell(6, r, totalMissing, totalMissing > 0 ? 12 : 13, 'n');\n  tr += '</row>';\n  rows.push(tr);\n\n  const cols = `<cols>\n    <col min=\"1\" max=\"1\" width=\"6\"  customWidth=\"1\"/>\n    <col min=\"2\" max=\"2\" width=\"14\" customWidth=\"1\"/>\n    <col min=\"3\" max=\"3\" width=\"30\" customWidth=\"1\"/>\n    <col min=\"4\" max=\"4\" width=\"16\" customWidth=\"1\"/>\n    <col min=\"5\" max=\"5\" width=\"14\" customWidth=\"1\"/>\n    <col min=\"6\" max=\"6\" width=\"16\" customWidth=\"1\"/>\n  </cols>`;\n\n  const merges = `<mergeCells count=\"2\">\n    <mergeCell ref=\"A1:F1\"/>\n    <mergeCell ref=\"A2:F2\"/>\n  </mergeCells>`;\n\n  return `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n<dimension ref=\"A1:F${r}\"/>\n${cols}\n<sheetData>${rows.join('')}</sheetData>\n${merges}\n</worksheet>`;\n}\n\n// ── Build Sheet 2 (Missing Details) ───────────────────────────\nfunction buildDetailsSheet() {\n  const rows = [];\n  const cell = (col, row, val, styleId, type) => {\n    const ref = colLetter(col) + row;\n    if (type === 's') return `<c r=\"${ref}\" s=\"${styleId}\" t=\"s\"><v>${val}</v></c>`;\n    if (type === 'n') return `<c r=\"${ref}\" s=\"${styleId}\"><v>${val}</v></c>`;\n    return `<c r=\"${ref}\" s=\"${styleId}\"/>`;\n  };\n  const DAYS = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];\n\n  // Row 1: title (A1:D1)\n  rows.push(`<row r=\"1\" ht=\"28\" customHeight=\"1\">${cell(1,1,sstAdd(`Missing Timesheet Dates — ${monthName} ${year}`),14,'s')}${cell(2,1,'',14)}${cell(3,1,'',14)}${cell(4,1,'',14)}</row>`);\n\n  // Row 2: header\n  const heads = ['Employee ID', 'Employee Name', 'Missing Date', 'Day of Week'];\n  let hr = '<row r=\"2\">';\n  heads.forEach((h, i) => { hr += cell(i+1, 2, sstAdd(h), 15, 's'); });\n  hr += '</row>';\n  rows.push(hr);\n\n  let r = 3;\n  for (const item of results) {\n    const d = item.json;\n    if (!d.missingDays || d.missingDays.length === 0) continue;\n    for (const dt of d.missingDays) {\n      const dayName = DAYS[new Date(dt).getDay()];\n      let row = `<row r=\"${r}\" ht=\"18\" customHeight=\"1\">`;\n      row += cell(1, r, sstAdd(d.empId || '-'), 4, 's');\n      row += cell(2, r, sstAdd(d.empName || ''), 4, 's');\n      row += cell(3, r, sstAdd(dt), 16, 's');\n      row += cell(4, r, sstAdd(dayName), 17, 's');\n      row += '</row>';\n      rows.push(row);\n      r++;\n    }\n  }\n\n  const cols = `<cols>\n    <col min=\"1\" max=\"1\" width=\"14\" customWidth=\"1\"/>\n    <col min=\"2\" max=\"2\" width=\"30\" customWidth=\"1\"/>\n    <col min=\"3\" max=\"3\" width=\"16\" customWidth=\"1\"/>\n    <col min=\"4\" max=\"4\" width=\"14\" customWidth=\"1\"/>\n  </cols>`;\n  const merges = `<mergeCells count=\"1\"><mergeCell ref=\"A1:D1\"/></mergeCells>`;\n\n  return `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n<dimension ref=\"A1:D${Math.max(r-1,2)}\"/>\n${cols}\n<sheetData>${rows.join('')}</sheetData>\n${merges}\n</worksheet>`;\n}\n\n// ── Build remaining XML parts ─────────────────────────────────\nconst sheet1Xml = buildSummarySheet();\nconst sheet2Xml = buildDetailsSheet();\nconst stylesXml = buildStyles();\n\nconst sstXml = `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"${sst.length}\" uniqueCount=\"${sst.length}\">\n${sst.map(s => `<si><t xml:space=\"preserve\">${esc(s)}</t></si>`).join('')}\n</sst>`;\n\nconst workbookXml = `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n<sheets>\n  <sheet name=\"Summary\" sheetId=\"1\" r:id=\"rId1\"/>\n  <sheet name=\"Missing Details\" sheetId=\"2\" r:id=\"rId2\"/>\n</sheets>\n</workbook>`;\n\nconst workbookRels = `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\n<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/>\n<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>\n</Relationships>`;\n\nconst rootRels = `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\n</Relationships>`;\n\nconst contentTypes = `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n<Default Extension=\"xml\" ContentType=\"application/xml\"/>\n<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\n<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\n<Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\n<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\n<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>\n</Types>`;\n\n// ── Minimal ZIP writer (stored, no compression) ───────────────\n// CRC32 table\nconst crcTable = (() => {\n  const t = new Uint32Array(256);\n  for (let n = 0; n < 256; n++) {\n    let c = n;\n    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);\n    t[n] = c >>> 0;\n  }\n  return t;\n})();\nfunction crc32(buf) {\n  let c = 0xFFFFFFFF;\n  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);\n  return (c ^ 0xFFFFFFFF) >>> 0;\n}\n\nfunction buildZip(files) {\n  // files: [{ name, data: Buffer }]\n  const localChunks = [];\n  const centralChunks = [];\n  let offset = 0;\n\n  for (const f of files) {\n    const nameBuf = Buffer.from(f.name, 'utf8');\n    const data    = f.data;\n    const crc     = crc32(data);\n    const size    = data.length;\n\n    // Local file header\n    const lh = Buffer.alloc(30);\n    lh.writeUInt32LE(0x04034b50, 0);   // signature\n    lh.writeUInt16LE(20, 4);            // version needed\n    lh.writeUInt16LE(0, 6);             // flags\n    lh.writeUInt16LE(0, 8);             // compression: stored\n    lh.writeUInt16LE(0, 10);            // mod time\n    lh.writeUInt16LE(0x21, 12);         // mod date (1980-01-01)\n    lh.writeUInt32LE(crc, 14);\n    lh.writeUInt32LE(size, 18);         // compressed size\n    lh.writeUInt32LE(size, 22);         // uncompressed size\n    lh.writeUInt16LE(nameBuf.length, 26);\n    lh.writeUInt16LE(0, 28);            // extra length\n\n    localChunks.push(lh, nameBuf, data);\n\n    // Central directory header\n    const ch = Buffer.alloc(46);\n    ch.writeUInt32LE(0x02014b50, 0);\n    ch.writeUInt16LE(20, 4);            // version made by\n    ch.writeUInt16LE(20, 6);            // version needed\n    ch.writeUInt16LE(0, 8);             // flags\n    ch.writeUInt16LE(0, 10);            // compression\n    ch.writeUInt16LE(0, 12);            // mod time\n    ch.writeUInt16LE(0x21, 14);         // mod date\n    ch.writeUInt32LE(crc, 16);\n    ch.writeUInt32LE(size, 20);\n    ch.writeUInt32LE(size, 24);\n    ch.writeUInt16LE(nameBuf.length, 28);\n    ch.writeUInt16LE(0, 30);            // extra length\n    ch.writeUInt16LE(0, 32);            // comment length\n    ch.writeUInt16LE(0, 34);            // disk number\n    ch.writeUInt16LE(0, 36);            // internal attrs\n    ch.writeUInt32LE(0, 38);            // external attrs\n    ch.writeUInt32LE(offset, 42);       // local header offset\n\n    centralChunks.push(ch, nameBuf);\n\n    offset += lh.length + nameBuf.length + data.length;\n  }\n\n  const centralBuf = Buffer.concat(centralChunks);\n  const localBuf   = Buffer.concat(localChunks);\n\n  // End of central directory\n  const eocd = Buffer.alloc(22);\n  eocd.writeUInt32LE(0x06054b50, 0);\n  eocd.writeUInt16LE(0, 4);             // disk\n  eocd.writeUInt16LE(0, 6);             // start disk\n  eocd.writeUInt16LE(files.length, 8);\n  eocd.writeUInt16LE(files.length, 10);\n  eocd.writeUInt32LE(centralBuf.length, 12);\n  eocd.writeUInt32LE(localBuf.length, 16);\n  eocd.writeUInt16LE(0, 20);            // comment length\n\n  return Buffer.concat([localBuf, centralBuf, eocd]);\n}\n\nconst files = [\n  { name: '[Content_Types].xml',          data: Buffer.from(contentTypes,  'utf8') },\n  { name: '_rels/.rels',                  data: Buffer.from(rootRels,      'utf8') },\n  { name: 'xl/workbook.xml',              data: Buffer.from(workbookXml,   'utf8') },\n  { name: 'xl/_rels/workbook.xml.rels',   data: Buffer.from(workbookRels,  'utf8') },\n  { name: 'xl/styles.xml',                data: Buffer.from(stylesXml,     'utf8') },\n  { name: 'xl/sharedStrings.xml',         data: Buffer.from(sstXml,        'utf8') },\n  { name: 'xl/worksheets/sheet1.xml',     data: Buffer.from(sheet1Xml,     'utf8') },\n  { name: 'xl/worksheets/sheet2.xml',     data: Buffer.from(sheet2Xml,     'utf8') },\n];\n\nconst xlsxBuf = buildZip(files);\nconst b64     = xlsxBuf.toString('base64');\n\nreturn [{ json: {\n  reportFileName, monthName, year,\n  totalEmployees: results.length,\n  totalMissing, totalFilled, totalWorking\n}, binary: {\n  report: {\n    data: b64,\n    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',\n    fileName: reportFileName,\n    fileExtension: 'xlsx'\n  }\n}}];"
+      },
+      "id": "ts-generate",
+      "name": "Generate Excel Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-768, 500],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "respondWith": "binary",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Disposition",
+                "value": "={{ 'attachment; filename=\"' + $json.reportFileName + '\"' }}"
+              },
+              {
+                "name": "Content-Type",
+                "value": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              }
+            ]
+          }
+        }
+      },
+      "id": "ts-respond",
+      "name": "Respond with Excel File",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [-544, 500]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [[{ "node": "Parse Request Params", "type": "main", "index": 0 }]]
+    },
+    "Parse Request Params": {
+      "main": [[
+        { "node": "Fetch Attendance Sheet",    "type": "main", "index": 0 },
+        { "node": "Fetch Timesheet Employees", "type": "main", "index": 0 }
+      ]]
+    },
+    "Fetch Attendance Sheet": {
+      "main": [[{ "node": "Merge Attendance + Employees", "type": "main", "index": 0 }]]
+    },
+    "Fetch Timesheet Employees": {
+      "main": [[{ "node": "Merge Attendance + Employees", "type": "main", "index": 1 }]]
+    },
+    "Merge Attendance + Employees": {
+      "main": [[{ "node": "Build Employee Working Days", "type": "main", "index": 0 }]]
+    },
+    "Build Employee Working Days": {
+      "main": [[{ "node": "Fetch Employee Timesheet Tab", "type": "main", "index": 0 }]]
+    },
+    "Fetch Employee Timesheet Tab": {
+      "main": [[{ "node": "Validate Timesheet Entries", "type": "main", "index": 0 }]]
+    },
+    "Validate Timesheet Entries": {
+      "main": [[{ "node": "Generate Excel Report", "type": "main", "index": 0 }]]
+    },
+    "Generate Excel Report": {
+      "main": [[{ "node": "Respond with Excel File", "type": "main", "index": 0 }]]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "instanceId": "8c0a50e23d627fe575360c4dfca06c0622aa513e4ec5067a5dae26d7fbf26ae4"
+  }
+}
